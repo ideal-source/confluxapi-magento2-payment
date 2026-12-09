@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Conflux\Payment\Model\Api;
 
 use Magento\Framework\App\Config\ScopeConfigInterface;
+use Magento\Framework\Exception\LocalizedException;
 use Magento\Sales\Api\Data\OrderAddressInterface;
 use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Api\Data\OrderItemInterface;
@@ -12,13 +13,6 @@ use Magento\Store\Model\ScopeInterface;
 
 class OrderDataBuilder
 {
-    /**
-     * @var string[]
-     */
-    private array $zeroDecimalCurrencies = [
-        'BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
-    ];
-
     public function __construct(
         private readonly ScopeConfigInterface $scopeConfig
     ) {
@@ -32,7 +26,7 @@ class OrderDataBuilder
             'mch_no' => $this->getConfig($methodCode, 'mch_no', $storeId),
             'gateway_no' => $this->getConfig($methodCode, 'gateway_no', $storeId),
             'mch_order_no' => (string)$order->getIncrementId(),
-            'amount' => $this->toMinorUnits((float)$order->getGrandTotal(), (string)$order->getOrderCurrencyCode()),
+            'amount' => $this->orderAmount($order),
             'currency' => (string)$order->getOrderCurrencyCode(),
         ];
     }
@@ -115,8 +109,43 @@ class OrderDataBuilder
 
     public function toMinorUnits(float $amount, string $currency): int
     {
-        $multiplier = in_array(strtoupper($currency), $this->zeroDecimalCurrencies, true) ? 1 : 100;
+        return (int)round($amount * $this->multiplier($currency));
+    }
 
-        return (int)round($amount * $multiplier);
+    /** The payable total must be representable exactly, both at checkout and on notification. */
+    public function orderAmount(OrderInterface $order): int
+    {
+        $currency = (string)$order->getOrderCurrencyCode();
+        $total = round((float)$order->getGrandTotal(), 4);
+        $amount = $this->toMinorUnits($total, $currency);
+        if ($amount <= 0 || (float)($amount / $this->multiplier($currency)) !== $total) {
+            throw new LocalizedException(__('Invalid order total for Conflux currency %1.', $currency));
+        }
+
+        return $amount;
+    }
+
+    /** Conflux API currency precision table (appendix/currency-precision). */
+    private function multiplier(string $currency): int
+    {
+        return match (strtoupper($currency)) {
+            'AFN', 'ALL', 'AMD', 'ANG', 'AOA', 'AWG', 'AZN', 'BAM', 'BBD', 'BGN', 'BIF', 'BMD',
+            'BND', 'BOB', 'BSD', 'BTN', 'BWP', 'BYN', 'BZD', 'CDF', 'CLP', 'CNH', 'CRC', 'CUP',
+            'CVE', 'DJF', 'DOP', 'DZD', 'ERN', 'ETB', 'FJD', 'FKP', 'FOK', 'GEL', 'GGP', 'GHS',
+            'GIP', 'GMD', 'GNF', 'GTQ', 'GYD', 'HNL', 'HRK', 'HTG', 'IMP', 'IRR', 'ISK', 'JEP',
+            'JMD', 'JPY', 'KGS', 'KHR', 'KID', 'KMF', 'KRW', 'KYD', 'KZT', 'LAK', 'LBP', 'LKR',
+            'LRD', 'LSL', 'MAD', 'MDL', 'MGA', 'MKD', 'MMK', 'MNT', 'MOP', 'MRU', 'MUR', 'MVR',
+            'MWK', 'MZN', 'NAD', 'NIO', 'NPR', 'PAB', 'PGK', 'PYG', 'QAR', 'RON', 'RSD', 'RWF',
+            'SBD', 'SCR', 'SDG', 'SHP', 'SLE', 'SOS', 'SRD', 'SSP', 'STN', 'SYP', 'SZL', 'TJS',
+            'TMT', 'TOP', 'TTD', 'TVD', 'TZS', 'UAH', 'UGX', 'UYU', 'UZS', 'VES', 'VND', 'VUV',
+            'WST', 'XAF', 'XCD', 'XDR', 'XOF', 'XPF', 'YER', 'ZMW', 'ZWL' => 1,
+            'AED', 'ARS', 'AUD', 'BDT', 'BRL', 'CAD', 'CHF', 'CNY', 'COP', 'CZK', 'DKK', 'EGP',
+            'EUR', 'GBP', 'HKD', 'HUF', 'IDR', 'ILS', 'INR', 'KES', 'MXN', 'MYR', 'NGN', 'NOK',
+            'NZD', 'PEN', 'PHP', 'PKR', 'PLN', 'RUB', 'SAR', 'SEK', 'SGD', 'THB', 'TRY', 'TWD',
+            'USD', 'ZAR' => 100,
+            'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND' => 1000,
+            'CLF' => 10000,
+            default => throw new LocalizedException(__('Unsupported Conflux currency %1.', $currency)),
+        };
     }
 }

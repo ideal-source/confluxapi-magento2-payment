@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:noNamespaceSchemaLocation="urn:magento:framework:ObjectManager/etc/config.xsd">
+    <type name="Magento\Sales\Model\CronJob\CleanExpiredOrders">
+        <plugin name="conflux_expiry_context" type="Conflux\Payment\Plugin\ExpiredOrders"/>
+    </type>
+    <type name="Magento\Sales\Api\OrderManagementInterface">
+        <plugin name="conflux_verify_expired_payment" type="Conflux\Payment\Plugin\ExpiredOrders"/>
+    </type>
+</config>

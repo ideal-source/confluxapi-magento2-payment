@@ -31,6 +31,21 @@ class Client
         return $this->post('/api/v1/pay', $payload, 'conflux_direct', $storeId);
     }
 
+    public function queryPayment(string $incrementId, string $methodCode, int $storeId): array
+    {
+        // Keep the cron timeouts local to this request, not the shared checkout client.
+        $curl = clone $this->curl;
+        $curl->setOption(CURLOPT_CONNECTTIMEOUT, 2);
+        $curl->setTimeout(5);
+        $response = $this->post('/api/v1/query', ['mch_order_no' => $incrementId], $methodCode, $storeId, $curl);
+        $data = $response['data'] ?? null;
+        if ($response['success'] !== true || !is_array($data) || ($data['mch_order_no'] ?? null) !== $incrementId) {
+            throw new \DomainException('Invalid Conflux payment query response.');
+        }
+
+        return $data;
+    }
+
     public function verifyNotification(array $notification, string $methodCode, ?int $storeId = null): bool
     {
         $timestamp = isset($notification['timestamp']) ? (string)$notification['timestamp'] : '';
@@ -42,17 +57,23 @@ class Client
             return false;
         }
 
-        $expected = hash_hmac(
-            'sha256',
-            $timestamp . $nonce . $dataRaw,
-            $this->getAppSecret($methodCode, $storeId)
-        );
+        $secret = $this->getAppSecret($methodCode, $storeId);
+        if ($secret === '') {
+            return false;
+        }
 
+        $expected = hash_hmac('sha256', $timestamp . $nonce . $dataRaw, $secret);
         return hash_equals($expected, strtolower($sign));
     }
 
-    private function post(string $path, array $payload, string $methodCode, ?int $storeId): array
-    {
+    private function post(
+        string $path,
+        array $payload,
+        string $methodCode,
+        ?int $storeId,
+        ?Curl $curl = null
+    ): array {
+        $curl ??= $this->curl;
         $body = $this->json->serialize($payload);
         $appId = $this->getConfig($methodCode, 'app_id', $storeId);
         $appSecret = $this->getAppSecret($methodCode, $storeId);
@@ -65,17 +86,17 @@ class Client
         $nonce = bin2hex(random_bytes(16));
         $signature = base64_encode(hash_hmac('sha256', $appId . $timestamp . $nonce . $body, $appSecret, true));
 
-        $this->curl->setHeaders([
+        $curl->setHeaders([
             'Content-Type' => 'application/json',
             'X-App-Id' => $appId,
             'X-Timestamp' => $timestamp,
             'X-Nonce' => $nonce,
             'X-Signature' => $signature,
         ]);
-        $this->curl->post($this->getBaseUrl($methodCode, $storeId) . $path, $body);
+        $curl->post($this->getBaseUrl($methodCode, $storeId) . $path, $body);
 
-        $responseBody = (string)$this->curl->getBody();
-        $status = (int)$this->curl->getStatus();
+        $responseBody = (string)$curl->getBody();
+        $status = (int)$curl->getStatus();
         $response = $responseBody !== '' ? $this->json->unserialize($responseBody) : [];
 
         if ($status < 200 || $status >= 300) {

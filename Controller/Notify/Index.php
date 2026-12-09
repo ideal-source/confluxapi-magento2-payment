@@ -7,6 +7,7 @@ namespace Conflux\Payment\Controller\Notify;
 use Conflux\Payment\Model\Api\Client;
 use Conflux\Payment\Model\Checkout;
 use Conflux\Payment\Model\Direct;
+use Conflux\Payment\Model\PaymentResult;
 use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Framework\App\Request\InvalidRequestException;
 use Magento\Framework\App\RequestInterface;
@@ -14,9 +15,8 @@ use Magento\Framework\App\CsrfAwareActionInterface;
 use Magento\Framework\Controller\Result\Raw;
 use Magento\Framework\Controller\Result\RawFactory;
 use Magento\Framework\Serialize\Serializer\Json;
-use Magento\Sales\Api\OrderRepositoryInterface;
-use Magento\Sales\Model\Order;
 use Magento\Sales\Model\OrderFactory;
+use Psr\Log\LoggerInterface;
 
 class Index implements HttpPostActionInterface, CsrfAwareActionInterface
 {
@@ -26,7 +26,8 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
         private readonly Json $json,
         private readonly Client $client,
         private readonly OrderFactory $orderFactory,
-        private readonly OrderRepositoryInterface $orderRepository
+        private readonly PaymentResult $paymentResult,
+        private readonly LoggerInterface $logger
     ) {
     }
 
@@ -45,10 +46,15 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
             return $result->setContents('success');
         }
 
-        $data = is_array($notification['data'] ?? null) ? $notification['data'] : [];
-        $incrementId = (string)($data['mch_order_no'] ?? '');
+        // Only data_raw is covered by the HMAC. Never post the unsigned data copy.
+        try {
+            $data = $this->json->unserialize($notification['data_raw'] ?? '');
+        } catch (\InvalidArgumentException | \TypeError) {
+            return $result->setHttpResponseCode(400)->setContents('invalid data');
+        }
+        $incrementId = $data['mch_order_no'] ?? '';
 
-        if ($incrementId === '') {
+        if (!is_string($incrementId) || $incrementId === '') {
             return $result->setHttpResponseCode(400)->setContents('missing order');
         }
 
@@ -66,38 +72,22 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
             return $result->setHttpResponseCode(401)->setContents('invalid sign');
         }
 
-        $payment = $order->getPayment();
-        $notifyId = (string)($notification['notify_id'] ?? '');
-        $handledNotifyIds = (array)$payment->getAdditionalInformation('conflux_notify_ids');
-        if ($notifyId !== '' && in_array($notifyId, $handledNotifyIds, true)) {
-            return $result->setContents('success');
+        $notification['data'] = $data;
+        try {
+            $this->paymentResult->apply($order, $notification);
+        } catch (\DomainException $e) {
+            $this->logger->warning('Conflux order {order}: {reason}', [
+                'order' => $incrementId,
+                'reason' => $e->getMessage(),
+            ]);
+            return $result->setHttpResponseCode(409)->setContents('payment conflict');
+        } catch (\Throwable $e) {
+            $this->logger->error('Conflux payment save failed for order {order}', [
+                'order' => $incrementId,
+                'exception' => $e,
+            ]);
+            return $result->setHttpResponseCode(500)->setContents('payment save failed');
         }
-
-        if ($notifyId !== '') {
-            $handledNotifyIds[] = $notifyId;
-            $payment->setAdditionalInformation('conflux_notify_ids', $handledNotifyIds);
-        }
-
-        if (!empty($data['flow_order_no'])) {
-            $flowOrderNo = (string)$data['flow_order_no'];
-            $payment->setTransactionId($flowOrderNo);
-            $payment->setLastTransId($flowOrderNo);
-        }
-        $payment->setAdditionalInformation('conflux_last_notification', $notification);
-
-        $tradeStatus = (string)($data['trade_status'] ?? '');
-        if ($tradeStatus === 'SUCCESS') {
-            $order->setState(Order::STATE_PROCESSING);
-            $order->setStatus(Order::STATE_PROCESSING);
-            $order->addCommentToStatusHistory(__('Conflux payment succeeded. Flow order: %1', $data['flow_order_no'] ?? ''));
-        } elseif ($tradeStatus === 'FAILED') {
-            if ($order->canCancel()) {
-                $order->cancel();
-            }
-            $order->addCommentToStatusHistory(__('Conflux payment failed: %1', $data['fail_reason'] ?? ''));
-        }
-
-        $this->orderRepository->save($order);
 
         return $result->setContents('success');
     }
