@@ -15,6 +15,7 @@ class Direct extends Info
         $response = (array)$payment->getAdditionalInformation('conflux_response');
         $notification = (array)$payment->getAdditionalInformation('conflux_last_notification');
         $notificationData = is_array($notification['data'] ?? null) ? $notification['data'] : [];
+        $captured = (string)$payment->getAdditionalInformation('conflux_captured_flow');
         $cardNumber = (string)$payment->getAdditionalInformation('conflux_card_number_masked');
 
         if ($cardNumber === '') {
@@ -34,6 +35,7 @@ class Direct extends Info
             $notificationData['flow_order_no'] ?? null,
         ]));
         $this->addIfNotEmpty($details, (string)__('Trade Status'), $this->firstScalar([
+            $captured !== '' && $captured === (string)$payment->getLastTransId() ? 'SUCCESS' : '',
             $notificationData['trade_status'] ?? null,
             $response['trade_status'] ?? null,
         ]));

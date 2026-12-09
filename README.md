@@ -232,10 +232,15 @@ data.mch_order_no
 
 Expected notification behavior:
 
-- `trade_status = SUCCESS`: order state and status are set to `processing`.
-- `trade_status = FAILED`: order is cancelled when Magento allows cancellation.
-- Duplicate notifications with the same `notify_id` are ignored after the first successful handling.
+- A verified payment is recorded once per Flow with a paid invoice. Late success on a cancelled order adds a private review note and leaves the order cancelled.
+- A failure notification triggers a payment lookup before cancellation. The payment must be confirmed failed, the payment history must be clear and Magento must allow cancellation.
 - Invalid JSON, unknown orders, invalid payment methods, or invalid signatures return an error HTTP response.
+
+## Scheduled payment reconciliation
+
+Keep the Magento Cron `default` group running. Check `cron_schedule` for the job `conflux_reconcile_payments`. Every five minutes it checks pending Conflux orders that are at least five minutes old and less than 24 hours old. Each run checks up to 50 orders and stops starting new lookups after 30 seconds. The next run resumes the batch.
+
+The job only queries Conflux. It verifies the original Flow, order number, amount and currency before recording a `SUCCESS` payment and paid invoice. It never charges the customer again. Other results leave the order and its expiry timer unchanged. Check the logs for lookup errors or conflicts. Review linked replacement orders and older backlog separately.
 
 ## Testing
 
