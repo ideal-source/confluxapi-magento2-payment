@@ -33,13 +33,31 @@ class Client
 
     public function queryPayment(string $incrementId, string $methodCode, int $storeId): array
     {
-        // Keep the cron timeouts local to this request, not the shared checkout client.
+        return $this->read('/api/v1/query', ['mch_order_no' => $incrementId], $methodCode, $storeId);
+    }
+
+    public function queryFlow(string $flow, string $methodCode, int $storeId): array
+    {
+        return $this->read('/api/v1/query', ['flow_order_no' => $flow], $methodCode, $storeId);
+    }
+
+    public function transactions(array $params, string $methodCode, int $storeId): array
+    {
+        return $this->read('/api/v1/transaction/list', $params, $methodCode, $storeId);
+    }
+
+    private function read(string $path, array $params, string $methodCode, int $storeId): array
+    {
+        // Keep read timeouts local to this request, not the shared checkout client.
         $curl = clone $this->curl;
         $curl->setOption(CURLOPT_CONNECTTIMEOUT, 2);
         $curl->setTimeout(5);
-        $response = $this->post('/api/v1/query', ['mch_order_no' => $incrementId], $methodCode, $storeId, $curl);
+        $response = $this->post($path, $params, $methodCode, $storeId, $curl);
         $data = $response['data'] ?? null;
-        if ($response['success'] !== true || !is_array($data) || ($data['mch_order_no'] ?? null) !== $incrementId) {
+        if ($response['success'] !== true || !is_array($data)
+            || (isset($params['mch_order_no']) && ($data['mch_order_no'] ?? null) !== $params['mch_order_no'])
+            || (isset($params['flow_order_no']) && ($data['flow_order_no'] ?? null) !== $params['flow_order_no'])
+        ) {
             throw new \DomainException('Invalid Conflux payment query response.');
         }
 

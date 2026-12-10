@@ -14,6 +14,7 @@ The module creates Conflux payment requests from Magento orders, redirects custo
 - PHP `^8.1`
 - Magento framework `^103.0`
 - Magento 2 modules:
+  - `Magento_Backend`
   - `Magento_Checkout`
   - `Magento_Config`
   - `Magento_Directory`
@@ -241,6 +242,19 @@ Expected notification behavior:
 Keep the Magento Cron `default` group running. Check `cron_schedule` for the job `conflux_reconcile_payments`. Every five minutes it checks pending Conflux orders that are at least five minutes old and less than 24 hours old. Each run checks up to 50 orders and stops starting new lookups after 30 seconds. The next run resumes the batch.
 
 The job only queries Conflux. It verifies the original Flow, order number, amount and currency before recording a `SUCCESS` payment and paid invoice. It never charges the customer again. Other results leave the order and its expiry timer unchanged. Check the logs for lookup errors or conflicts. Review linked replacement orders and older backlog separately.
+
+## Confirming Conflux payments on rebuilt orders
+
+Use this action for a canceled original and a pending replacement linked by Magento in both directions. Both orders must have the same store, totals and currencies, including base values. Order number suffixes alone are insufficient.
+
+1. Grant the operator order view access and **Confirm Conflux Payment on Rebuilt Orders** under Sales order actions. Sign in again after role changes.
+2. Open **Sales → Orders → rebuilt order → Payment Information**. Check the original Conflux Flow and click **Verify Conflux Payment**. If the original has no saved Flow, enter it from the Conflux dashboard.
+3. Check both order numbers, the Flow, amount and currency. For Square replacements, independently verify in Square that there is no payment, authorization or pending attempt before selecting the checkbox. The plugin cannot query Square. Stop if uncertain.
+4. Click **Confirm Conflux Payment** within five minutes. Only the latest preview in an admin session is valid. Confirmation consumes it and repeats the gateway checks.
+
+The plugin uses the original store and payment method to query the Flow and page through refunds, inquiries, chargebacks and warnings since order creation. Failed refunds are ignored. Any other refund, risk event, incomplete history or timeout requires review. Prior payment activity, invoices, shipments, conflicting links and additional replacements also block confirmation.
+
+The original stays canceled. The replacement uses the original Conflux method and retains an audit of the previous method and operator. Verify one paid invoice, one capture with the original Flow, full payment and zero due. This action neither charges the customer again nor initiates shipment. Check Mabang separately for actual receipt.
 
 ## Testing
 

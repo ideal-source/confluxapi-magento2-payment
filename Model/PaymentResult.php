@@ -222,7 +222,7 @@ class PaymentResult
         if (!in_array($data['trade_status'] ?? null, ['SUCCESS', 'FAILED'], true)) {
             throw new \DomainException('Unexpected payment status.');
         }
-        $key = 'conflux_flow_' . substr(hash('sha256', strtolower($flow)), 0, 32);
+        $key = self::flowLockKey($flow);
         $locked = false;
         // A cancellation must leave the Flow available while waiting for the order.
         if (!$cancelPending) {
@@ -255,6 +255,10 @@ class PaymentResult
                 if ($this->alreadyCaptured($order, $flow)) {
                     return false;
                 }
+                // A late delivery for a reconciled original must not reopen it or book the Flow again.
+                if ($order->isCanceled() && $this->assignedToRebuild($order, $flow)) {
+                    return false;
+                }
                 $this->checkFlowOwnership($order, $flow);
                 return $apply($order);
             };
@@ -267,14 +271,49 @@ class PaymentResult
         }
     }
 
-    private function validatePayment(Order $order, array $data): void
+    public static function flowLockKey(string $flow): string
+    {
+        return 'conflux_flow_' . substr(hash('sha256', strtolower($flow)), 0, 32);
+    }
+
+    private function assignedToRebuild(Order $order, string $flow): bool
+    {
+        $payment = $order->getPayment();
+        $childId = (int)$payment->getAdditionalInformation('conflux_rebuilt_order_id');
+        if (!$childId || $childId !== (int)$order->getRelationChildId()
+            || $payment->getAdditionalInformation('conflux_rebuilt_flow') !== $flow
+        ) {
+            return false;
+        }
+        $child = $this->orderFactory->create();
+        $this->resource->load($child, $childId);
+        return (int)$child->getRelationParentId() === (int)$order->getId()
+            && $child->getPayment()->getAdditionalInformation('conflux_rebuilt_flow') === $flow
+            && $this->alreadyCaptured($child, $flow);
+    }
+
+    public function validateRebuiltSource(Order $order, array $data): void
+    {
+        $this->validatePayment($order, $data, true);
+        if ($this->alreadyCaptured($order, $data['flow_order_no'])) {
+            throw new \DomainException('The original order has already been paid.');
+        }
+        $this->checkFlowOwnership($order, $data['flow_order_no'], true);
+    }
+
+    private function validatePayment(Order $order, array $data, bool $manual = false): void
     {
         $payment = $order->getPayment();
         $response = (array)$payment->getAdditionalInformation('conflux_response');
         $flow = $data['flow_order_no'] ?? null;
         $lastId = (string)$payment->getLastTransId();
+        $initialized = $response['flow_order_no'] ?? $lastId;
+        // A manual recovery may be the first time a missing Flow is stored locally.
+        if ($initialized === '' && $order->isCanceled() && $payment->getAdditionalInformation('conflux_rebuilt_order_id')) {
+            $initialized = $payment->getAdditionalInformation('conflux_rebuilt_flow');
+        }
         if (
-            !is_string($flow) || $flow === '' || ($response['flow_order_no'] ?? $lastId) !== $flow
+            !is_string($flow) || $flow === '' || ($initialized !== $flow && (!$manual || $initialized !== ''))
             || ($lastId !== '' && $lastId !== $flow)
         ) {
             throw new \DomainException('Flow does not match the initialized payment.');
@@ -306,17 +345,19 @@ class PaymentResult
         }
     }
 
-    private function checkFlowOwnership(Order $order, string $flow): void
+    private function checkFlowOwnership(Order $order, string $flow, bool $allMethods = false): void
     {
         $db = $this->resource->getConnection();
         foreach (['sales_payment_transaction' => 'txn_id', 'sales_invoice' => 'transaction_id'] as $table => $field) {
             $select = $db->select()
                 ->from(['s' => $this->resource->getTable($table)], 'order_id')
                 ->join(['p' => $this->resource->getTable('sales_order_payment')], 'p.parent_id = s.order_id', [])
-                ->where('p.method IN (?)', [Checkout::METHOD_CODE, Direct::METHOD_CODE])
                 ->where('s.order_id <> ?', $order->getId())
                 ->where('s.' . $field . ' = ?', $flow)
                 ->limit(1);
+            if (!$allMethods) {
+                $select->where('p.method IN (?)', [Checkout::METHOD_CODE, Direct::METHOD_CODE]);
+            }
             if ($table === 'sales_payment_transaction') {
                 $select->where('s.txn_type = ?', Transaction::TYPE_CAPTURE);
             }
@@ -355,7 +396,7 @@ class PaymentResult
         return true;
     }
 
-    private function recordCapture(Order $order, string $flow): void
+    public function recordCapture(Order $order, string $flow): void
     {
         if (!$order->canInvoice() || (float)$order->getTotalCanceled() > 0) {
             throw new \DomainException('Order cannot be invoiced.');

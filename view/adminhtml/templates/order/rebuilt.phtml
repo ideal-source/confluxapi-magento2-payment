@@ -1,0 +1,33 @@
+<?php
+/** @var \Magento\Sales\Block\Adminhtml\Order\AbstractOrder $block */
+/** @var \Magento\Framework\Escaper $escaper */
+$order = $block->getOrder();
+$flow = $block->getViewModel()->originalFlow($order);
+if ($flow === null) {
+    return;
+}
+?>
+<fieldset class="admin__fieldset" data-mage-init='{"Conflux_Payment/js/rebuilt":{}}'
+          data-order-id="<?= (int)$order->getId() ?>"
+          data-url="<?= $escaper->escapeUrl($block->getUrl('conflux_payment/order/reconcile')) ?>">
+    <legend><strong><?= $escaper->escapeHtml(__('Confirm Conflux Payment')) ?></strong></legend>
+    <p><?= $escaper->escapeHtml(__('Verify the original payment before recording it on this order. The customer will not be charged again.')) ?></p>
+    <label>
+        <?= $escaper->escapeHtml(__('Conflux Flow Order No')) ?>
+        <input type="text" data-role="flow" class="admin__control-text" maxlength="100" autocomplete="off"
+               value="<?= $escaper->escapeHtmlAttr($flow) ?>">
+    </label>
+    <button type="button" data-role="verify"><?= $escaper->escapeHtml(__('Verify Conflux Payment')) ?></button>
+    <p role="status" aria-live="polite" data-role="result"></p>
+    <div data-role="preview" hidden>
+        <p data-role="square" hidden>
+            <label>
+                <input type="checkbox" data-role="checked">
+                <?= $escaper->escapeHtml(__('I verified in Square that this order has no payment or authorization.')) ?>
+            </label>
+        </p>
+        <button type="button" class="action-primary" data-role="confirm" disabled>
+            <?= $escaper->escapeHtml(__('Confirm Conflux Payment')) ?>
+        </button>
+    </div>
+</fieldset>

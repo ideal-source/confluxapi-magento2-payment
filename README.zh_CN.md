@@ -14,6 +14,7 @@ Conflux API Payment for Magento 2 为 Magento 结账流程提供两种支付方�
 - PHP `^8.1`
 - Magento framework `^103.0`
 - Magento 2 模块：
+  - `Magento_Backend`
   - `Magento_Checkout`
   - `Magento_Config`
   - `Magento_Directory`
@@ -241,6 +242,19 @@ data.mch_order_no
 请确保服务器正在运行 Magento Cron 的 `default` 组。可在 `cron_schedule` 中检查 `conflux_reconcile_payments` 的执行记录。任务每 5 分钟运行一次，轮询下单满 5 分钟、未满 24 小时的 Conflux 待支付订单。每轮最多检查 50 单，运行到 30 秒后不再开始下一单，剩余订单留到下一轮。
 
 任务只调用查单接口。核对原 Flow、订单号、金额及币种后，只有 `SUCCESS` 才补记收款和开票，不会再次扣款。其他结果不会提前取消订单或刷新订单的过期时间。查单异常或数据冲突会记录警告。已关联的重建单和历史积压订单需要另行核对。
+
+## 在后台确认重建单的 Conflux 付款
+
+仅对原单已取消、双方仍保留 Magento 重建关联、重建单待付款且两单都没有入账或发货记录的情况使用。两单必须属于同一店铺，订单金额、基础金额及对应币种必须一致。插件不根据订单号后缀推断关联。
+
+1. 为经授权的操作员授予订单查看权限及订单操作下的 **Confirm Conflux Payment on Rebuilt Orders** 权限。权限变更后重新登录。
+2. 打开 **Sales → Orders → 重建单 → Payment Information**，核对原单的 Conflux Flow，点击 **Verify Conflux Payment**。原单没有保存 Flow 时，可从 Conflux 后台查找原始流水并输入。
+3. 核对原单号、重建单号、Flow、金额及币种。若重建单用的是 Square，先到 Square 后台确认没有付款、授权或在途交易，核实后才能勾选。插件不访问 Square。无法确认时停止操作。
+4. 在五分钟内点击 **Confirm Conflux Payment**。插件重新查询原单和交易历史，核对成功后才会在重建单登记收款。一个管理员会话只保留最近一次核验，确认后凭证失效。
+
+插件使用原单的 Conflux 配置查询流水，自原单创建时起分段分页检查退款、询单、拒付和拒付预警。已确认失败的退款不阻止入账。发现其他退款、风险记录、历史查询不完整或超时，均需人工复核。已有支付尝试、关联不完整、有其他重建单或有发票的订单也需单独处理。
+
+成功后，原单保留取消状态，重建单沿用原单的 Conflux 支付方式，并记录原支付方式和操作员。核对一张已付发票、一笔对应 Flow 的收款、已付全额及零待付金额。插件不会再次扣款或主动发货。请另查马帮接收记录，确认订单已同步。
 
 ## 测试
 
