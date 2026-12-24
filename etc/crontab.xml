@@ -5,5 +5,8 @@
         <job name="conflux_reconcile_payments" instance="Conflux\Payment\Cron\ReconcilePayments" method="execute">
             <schedule>*/5 * * * *</schedule>
         </job>
+        <job name="conflux_reconcile_refunds" instance="Conflux\Payment\Cron\ReconcileRefunds" method="execute">
+            <schedule>*/5 * * * *</schedule>
+        </job>
     </group>
 </config>

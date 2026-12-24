@@ -4,60 +4,66 @@ declare(strict_types=1);
 
 namespace Conflux\Payment\Model\Api;
 
-use Conflux\Payment\Model\Direct;
+use Conflux\Payment\Model\PaymentResult;
 use Magento\Framework\Controller\Result\Redirect;
 use Magento\Framework\Controller\Result\RedirectFactory;
-use Magento\Framework\Message\ManagerInterface;
-use Magento\Framework\Phrase;
+use Magento\Framework\UrlInterface;
 use Magento\Sales\Api\Data\OrderInterface;
-use Magento\Sales\Api\OrderRepositoryInterface;
+use Psr\Log\LoggerInterface;
 
 class PaymentRedirectHandler
 {
     public function __construct(
         private readonly RedirectFactory $redirectFactory,
-        private readonly ManagerInterface $messageManager,
-        private readonly OrderRepositoryInterface $orderRepository
+        private readonly UrlInterface $urls,
+        private readonly PaymentResult $paymentResult,
+        private readonly LoggerInterface $logger
     ) {
     }
 
     public function redirectFromResponse(OrderInterface $order, array $response): Redirect
+    {
+        return $this->finish($order, $response, null);
+    }
+
+    public function redirectFromFailure(OrderInterface $order, \Exception $failure): Redirect
+    {
+        return $this->finish($order, [], $failure);
+    }
+
+    private function finish(OrderInterface $order, array $response, ?\Exception $failure): Redirect
     {
         $resultRedirect = $this->redirectFactory->create();
         $data = is_array($response['data'] ?? null) ? $response['data'] : [];
         $nextAction = is_array($data['next_action'] ?? null) ? $data['next_action'] : [];
         $redirectUrl = $this->getRedirectUrl($data, $nextAction, $response);
 
-        $payment = $order->getPayment();
-        $payment->setAdditionalInformation('conflux_response', $data);
-        if (!empty($data['flow_order_no'])) {
-            $flowOrderNo = (string)$data['flow_order_no'];
-            $payment->setTransactionId($flowOrderNo);
-            $payment->setLastTransId($flowOrderNo);
-        }
-        if ($payment->getMethod() === Direct::METHOD_CODE) {
-            $this->clearSensitiveCardData($payment);
-        }
-        $order->addCommentToStatusHistory(__('Conflux payment was initialized. Flow order: %1', $data['flow_order_no'] ?? ''));
-        $this->orderRepository->save($order);
-
-        if ($redirectUrl === '') {
-            if (($data['trade_status'] ?? '') === 'SUCCESS') {
-                $this->messageManager->addSuccessMessage(__('Conflux payment was completed successfully.'));
-                return $resultRedirect->setPath('checkout/onepage/success');
+        try {
+            $paid = $this->paymentResult->finishInitialization($order, $failure ? null : $data);
+            if (!$paid && !$failure && $redirectUrl !== ''
+                && !in_array($data['trade_status'] ?? null, ['SUCCESS', 'FAILED'], true)
+            ) {
+                return $resultRedirect->setUrl($redirectUrl);
             }
-
-            $this->messageManager->addErrorMessage($this->getFailureMessage($data));
-            return $resultRedirect->setPath('checkout/onepage/failure');
+        } catch (\Throwable $e) {
+            $failure = $e;
         }
 
-        return $resultRedirect->setUrl($redirectUrl);
+        if ($failure) {
+            $this->logger->warning('Conflux initialization requires verification for order {order} ({type})', [
+                'order' => $order->getIncrementId(), 'type' => get_class($failure),
+            ]);
+        }
+
+        // Even a synchronous success must pass the same accounting checks as a browser return.
+        return $resultRedirect->setPath('conflux/checkout/status', ['ref' => $order->getEntityId()]);
     }
 
     private function getRedirectUrl(array $data, array $nextAction, array $response): string
     {
         foreach ([
             $nextAction['url'] ?? null,
+            $data['three_ds_url'] ?? null,
             $nextAction['qr_code'] ?? null,
             $data['checkout_url'] ?? null,
             $data['redirect_url'] ?? null,
@@ -69,60 +75,22 @@ class PaymentRedirectHandler
             }
 
             $url = trim((string)$url);
-            if ($url !== '') {
+            if (!filter_var($url, FILTER_VALIDATE_URL) || str_contains($url, '\\')
+                || parse_url($url, PHP_URL_USER) !== null
+            ) {
+                continue;
+            }
+            // A local development checkout may use HTTP only between two loopback origins.
+            $loopback = ['localhost', '127.0.0.1', '[::1]'];
+            if (str_starts_with($url, 'https://')
+                || (str_starts_with($url, 'http://')
+                    && in_array(parse_url($url, PHP_URL_HOST), $loopback, true)
+                    && in_array(parse_url($this->urls->getBaseUrl(), PHP_URL_HOST), $loopback, true))
+            ) {
                 return $url;
             }
         }
 
         return '';
-    }
-
-    private function getFailureMessage(array $data): Phrase
-    {
-        $reason = $this->getFailureReason($data);
-
-        if ($reason !== '') {
-            return __('Your payment could not be completed. Please try another card or contact your bank. Reason: %1', $reason);
-        }
-
-        return __('Your payment could not be completed. Please try another card or contact your bank.');
-    }
-
-    private function getFailureReason(array $data): string
-    {
-        foreach (['fail_reason', 'message', 'error_message'] as $field) {
-            if (!isset($data[$field]) || is_array($data[$field])) {
-                continue;
-            }
-
-            $reason = trim((string)$data[$field]);
-            if ($reason !== '') {
-                return $reason;
-            }
-        }
-
-        return '';
-    }
-
-    private function clearSensitiveCardData($payment): void
-    {
-        $cardNumber = (string)$payment->getAdditionalInformation('conflux_card_number');
-        if ($cardNumber !== '' && !$payment->getAdditionalInformation('conflux_card_number_masked')) {
-            $payment->setAdditionalInformation('conflux_card_number_masked', $this->maskCardNumber($cardNumber));
-        }
-
-        $payment->unsAdditionalInformation('conflux_card_number');
-        $payment->unsAdditionalInformation('conflux_cvv');
-    }
-
-    private function maskCardNumber(string $cardNumber): string
-    {
-        $cardNumber = preg_replace('/\D+/', '', $cardNumber) ?: '';
-
-        if ($cardNumber === '') {
-            return '';
-        }
-
-        return str_repeat('*', max(strlen($cardNumber) - 4, 0)) . substr($cardNumber, -4);
     }
 }

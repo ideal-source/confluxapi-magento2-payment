@@ -8,6 +8,8 @@ use Conflux\Payment\Model\Api\Client;
 use Conflux\Payment\Model\Checkout;
 use Conflux\Payment\Model\Direct;
 use Conflux\Payment\Model\PaymentResult;
+use Conflux\Payment\Model\RefundResult;
+use Conflux\Payment\Model\PaymentReviewException;
 use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Framework\App\Request\InvalidRequestException;
 use Magento\Framework\App\RequestInterface;
@@ -27,6 +29,7 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
         private readonly Client $client,
         private readonly OrderFactory $orderFactory,
         private readonly PaymentResult $paymentResult,
+        private readonly RefundResult $refundResult,
         private readonly LoggerInterface $logger
     ) {
     }
@@ -42,7 +45,7 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
             return $result->setHttpResponseCode(400)->setContents('invalid json');
         }
 
-        if (!is_array($notification) || ($notification['notify_type'] ?? '') !== 'PAYMENT') {
+        if (!is_array($notification) || !in_array($notification['notify_type'] ?? '', ['PAYMENT', 'REFUND'], true)) {
             return $result->setContents('success');
         }
 
@@ -74,17 +77,24 @@ class Index implements HttpPostActionInterface, CsrfAwareActionInterface
 
         $notification['data'] = $data;
         try {
-            $this->paymentResult->apply($order, $notification);
-        } catch (\DomainException $e) {
+            // notify_type is outside the signature. Never treat a refund payload as a payment.
+            if ($notification['notify_type'] === 'REFUND') {
+                $this->refundResult->notify($order, $data);
+            } elseif (isset($data['refund_status']) || isset($data['flow_refund_no'])) {
+                throw new \DomainException('Unexpected refund data in a payment notification.');
+            } else {
+                $this->paymentResult->apply($order, $notification);
+            }
+        } catch (\DomainException | PaymentReviewException $e) {
             $this->logger->warning('Conflux order {order}: {reason}', [
                 'order' => $incrementId,
                 'reason' => $e->getMessage(),
             ]);
             return $result->setHttpResponseCode(409)->setContents('payment conflict');
         } catch (\Throwable $e) {
-            $this->logger->error('Conflux payment save failed for order {order}', [
+            $this->logger->error('Conflux payment save failed for order {order} ({type})', [
                 'order' => $incrementId,
-                'exception' => $e,
+                'type' => get_class($e),
             ]);
             return $result->setHttpResponseCode(500)->setContents('payment save failed');
         }

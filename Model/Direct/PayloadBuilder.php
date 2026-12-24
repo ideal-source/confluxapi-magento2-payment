@@ -21,18 +21,20 @@ class PayloadBuilder
     ) {
     }
 
-    public function build(OrderInterface $order): array
+    public function build(OrderInterface $order, array $card): array
     {
         $methodCode = (string)$order->getPayment()->getMethod();
         $billingAddress = $order->getBillingAddress();
         $shippingAddress = $order->getShippingAddress() ?: $billingAddress;
-        $cardDetails = $this->buildCardDetails($order);
+        $cardDetails = $this->buildCardDetails($card);
         $cardType = $this->detectCardType($cardDetails['card_number']);
 
         $payload = $this->orderDataBuilder->buildBasePayload($order, $methodCode);
         $payload['way_code'] = $cardType;
         $payload['card_details'] = $cardDetails;
-        $payload['return_url'] = $this->urlBuilder->getUrl('checkout/onepage/success', ['_secure' => true]);
+        $payload['return_url'] = $this->urlBuilder->getUrl('conflux/checkout/status', [
+            '_secure' => true, 'ref' => $order->getEntityId(),
+        ]);
         $payload['notify_url'] = $this->urlBuilder->getUrl('conflux/notify/index', ['_secure' => true]);
         $payload['billing_info'] = $this->orderDataBuilder->buildAddress($billingAddress);
         $payload['shipping_info'] = $this->orderDataBuilder->buildAddress($shippingAddress);
@@ -47,22 +49,19 @@ class PayloadBuilder
         return $payload;
     }
 
-    private function buildCardDetails(OrderInterface $order): array
+    private function buildCardDetails(array $card): array
     {
-        $cardNumber = preg_replace('/\D+/', '', (string)$this->getAdditionalInformation($order, 'card_number'));
-        $expiryMonth = str_pad((string)$this->getAdditionalInformation($order, 'expiry_month'), 2, '0', STR_PAD_LEFT);
-        $expiryYear = substr((string)$this->getAdditionalInformation($order, 'expiry_year'), -2);
-        $cvv = preg_replace('/\D+/', '', (string)$this->getAdditionalInformation($order, 'cvv'));
-
-        if ($cardNumber === '' || $expiryMonth === '' || $expiryYear === '' || $cvv === '') {
-            throw new LocalizedException(__('Please enter complete credit card information.'));
+        foreach (['card_number' => '/^\d{13,19}$/D', 'expiry_month' => '/^(0?[1-9]|1[0-2])$/D',
+                  'expiry_year' => '/^\d{2}$/D', 'cvv' => '/^\d{3,4}$/D'] as $field => $pattern) {
+            if (!is_string($card[$field] ?? null) || !preg_match($pattern, $card[$field])) {
+                throw new LocalizedException(__('Please enter complete credit card information.'));
+            }
         }
-
         return [
-            'card_number' => $cardNumber,
-            'expiry_year' => $expiryYear,
-            'expiry_month' => $expiryMonth,
-            'cvv' => $cvv,
+            'card_number' => $card['card_number'],
+            'expiry_year' => $card['expiry_year'],
+            'expiry_month' => str_pad($card['expiry_month'], 2, '0', STR_PAD_LEFT),
+            'cvv' => $card['cvv'],
         ];
     }
 
@@ -118,7 +117,7 @@ class PayloadBuilder
             'screen_height' => (int)$this->getAdditionalInformation($order, 'browser_screen_height'),
             'screen_width' => (int)$this->getAdditionalInformation($order, 'browser_screen_width'),
             'user_agent' => (string)$this->getAdditionalInformation($order, 'browser_user_agent'),
-            'time_zone' => (string)($this->getAdditionalInformation($order, 'browser_time_zone') ?: 'UTC'),
+            'time_zone' => (string)($this->getAdditionalInformation($order, 'browser_time_zone') ?: 'UTC+00'),
         ];
     }
 

@@ -1,0 +1,16 @@
+<?php
+/** @var \Magento\Framework\View\Element\Template $block */
+/** @var \Magento\Framework\Escaper $escaper */
+?>
+<div class="conflux-status" role="status">
+    <?php if ($block->getData('status') === 'PENDING'): ?>
+        <p><?= $escaper->escapeHtml(__('Payment is awaiting confirmation. Complete any open verification step. Please do not pay again or place another order.')) ?></p>
+        <a class="action primary" href="<?= $escaper->escapeUrl($block->getUrl('conflux/checkout/status', ['ref' => $block->getData('ref')])) ?>">
+            <?= $escaper->escapeHtml(__('Check payment status')) ?>
+        </a>
+    <?php elseif ($block->getData('status') === 'REFUNDED'): ?>
+        <p><?= $escaper->escapeHtml(__('This order is closed or has a refund. Please check your order details.')) ?></p>
+    <?php else: ?>
+        <p><?= $escaper->escapeHtml(__('We could not match this return to your checkout session. Check your order or contact the store before paying again.')) ?></p>
+    <?php endif; ?>
+</div>

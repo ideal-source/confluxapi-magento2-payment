@@ -1,9 +1,8 @@
 define([
     'Magento_Checkout/js/view/payment/default',
-    'Magento_Checkout/js/action/redirect-on-success',
     'ko',
     'mage/translate'
-], function (Component, redirectOnSuccessAction, ko, $t) {
+], function (Component, ko, $t) {
     'use strict';
 
     return Component.extend({
@@ -39,13 +38,18 @@ define([
         getData: function () {
             var browserInfo = this.getBrowserInfo();
 
+            // Bind the subsequent form submission to this checkout, even with multiple tabs.
+            if (!this.attempt) {
+                this.attempt = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), function (byte) {
+                    return byte.toString(16).padStart(2, '0');
+                }).join('');
+            }
+
             return {
                 method: this.item.method,
                 additional_data: {
-                    card_number: this.normalizeCardNumber(this.cardNumber()),
-                    expiry_month: this.expiryMonth(),
-                    expiry_year: this.expiryYear(),
-                    cvv: this.cvv(),
+                    attempt: this.attempt,
+                    card_last4: this.normalizeCardNumber(this.cardNumber()).slice(-4),
                     card_type: this.getCardType(),
                     browser_screen_height: browserInfo.screen_height,
                     browser_screen_width: browserInfo.screen_width,
@@ -124,8 +128,38 @@ define([
         },
 
         afterPlaceOrder: function () {
-            redirectOnSuccessAction.redirectUrl = window.checkoutConfig.payment.conflux.redirectUrls[this.item.method];
-            redirectOnSuccessAction.execute();
+            var url = new URL(window.checkoutConfig.payment.conflux.redirectUrls[this.item.method], window.location.href),
+                form = document.createElement('form'),
+                fields = {
+                    form_key: window.checkoutConfig.formKey,
+                    attempt: this.attempt,
+                    card_number: this.normalizeCardNumber(this.cardNumber()),
+                    expiry_month: this.expiryMonth(),
+                    expiry_year: this.expiryYear(),
+                    cvv: this.cvv()
+                };
+
+            if (url.origin !== window.location.origin || url.protocol !== 'https:' || !fields.form_key) {
+                this.messageContainer.addErrorMessage({message: $t('Unable to start secure payment. Please check your order.')});
+                return;
+            }
+
+            form.method = 'post';
+            form.action = url.href;
+            form.autocomplete = 'off';
+            Object.keys(fields).forEach(function (key) {
+                var input = document.createElement('input');
+
+                input.type = 'hidden';
+                input.name = key;
+                input.value = fields[key];
+                form.appendChild(input);
+            });
+            document.body.appendChild(form);
+            form.submit();
+            form.remove();
+            this.cardNumber('');
+            this.cvv('');
         },
 
         normalizeCardNumber: function (number) {
@@ -195,9 +229,10 @@ define([
             var offset = new Date().getTimezoneOffset(),
                 sign = offset <= 0 ? '+' : '-',
                 absoluteOffset = Math.abs(offset),
-                hours = String(Math.floor(absoluteOffset / 60)).padStart(2, '0');
+                hours = String(Math.floor(absoluteOffset / 60)).padStart(2, '0'),
+                minutes = absoluteOffset % 60;
 
-            return 'UTC' + sign + hours;
+            return 'UTC' + sign + hours + (minutes ? ':' + String(minutes).padStart(2, '0') : '');
         }
     });
 });

@@ -8,6 +8,7 @@ use Conflux\Payment\Model\Api\Client;
 use Conflux\Payment\Model\Api\OrderDataBuilder;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Lock\LockManagerInterface;
+use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Api\OrderStatusHistoryRepositoryInterface;
 use Magento\Sales\Model\Order;
@@ -16,6 +17,7 @@ use Magento\Sales\Model\Order\Payment\Transaction;
 use Magento\Sales\Model\OrderFactory;
 use Magento\Sales\Model\OrderMutexInterface;
 use Magento\Sales\Model\ResourceModel\Order as OrderResource;
+use Magento\Sales\Model\ResourceModel\Order\Payment as PaymentResource;
 use Psr\Log\LoggerInterface;
 
 class PaymentResult
@@ -30,9 +32,134 @@ class PaymentResult
         private readonly OrderRepositoryInterface $orders,
         private readonly OrderDataBuilder $amounts,
         private readonly Client $client,
+        private readonly PaymentResource $payments,
+        private readonly PaymentHistory $transactions,
         private readonly OrderStatusHistoryRepositoryInterface $history,
         private readonly LoggerInterface $logger
     ) {
+    }
+
+    /** Commit the attempt before sending money requests. An ambiguous HTTP failure must not release it. */
+    public function beginInitialization(OrderInterface $original, mixed $attempt = null, string $lastFour = ''): void
+    {
+        $id = (int)$original->getEntityId();
+        $claimed = $this->mutex->execute($id, function () use ($id, $original, $attempt, $lastFour): bool {
+            $order = $this->orderFactory->create();
+            $this->resource->load($order, $id);
+            $payment = $order->getPayment();
+            if (!$payment || $order->getIncrementId() !== $original->getIncrementId()
+                || (int)$order->getStoreId() !== (int)$original->getStoreId()
+                || $payment->getMethod() !== $original->getPayment()->getMethod()
+                || $order->getGrandTotal() !== $original->getGrandTotal()
+                || $order->getOrderCurrencyCode() !== $original->getOrderCurrencyCode()
+            ) {
+                throw new \DomainException('Checkout order changed.');
+            }
+            if ($payment->getMethod() === Direct::METHOD_CODE
+                && (!is_string($attempt) || !preg_match('/^[a-f0-9]{32}$/D', $attempt)
+                    || $payment->getAdditionalInformation('conflux_attempt_hash') !== hash('sha256', $attempt)
+                    || $payment->getAdditionalInformation('conflux_card_number_masked') !== '****' . $lastFour)
+            ) {
+                throw new \DomainException('Checkout attempt does not match this order.');
+            }
+            if (!$this->isPendingCandidate($order) || $payment->getAdditionalInformation('conflux_started')
+                || $this->initializedFlow($order) !== '' || $payment->getAdditionalInformation('conflux_response') !== null
+                || $this->alreadyCaptured($order, '')
+            ) {
+                return false;
+            }
+            $payment->setAdditionalInformation('conflux_started', true);
+            $this->payments->save($payment);
+            return true;
+        });
+        if (!$claimed) {
+            // Re-read payment status outside the order lock. The redirect handler recognizes settled orders.
+            $this->reconcilePending($id);
+            throw new LocalizedException(__('Payment status changed. Please check your order before retrying.'));
+        }
+    }
+
+    /** Keep only the gateway fields needed for reconciliation, even if the provider echoes its request. */
+    private function paymentMetadata(array $data): array
+    {
+        $metadata = array_intersect_key($data, array_flip([
+            'mch_order_no', 'flow_order_no', 'amount', 'currency', 'trade_status',
+        ]));
+        if (isset($data['custom_params']['magento_order_id'])) {
+            $metadata['custom_params'] = ['magento_order_id' => $data['custom_params']['magento_order_id']];
+        }
+        return $metadata;
+    }
+
+    /**
+     * Return true if a webhook already settled the order while checkout was waiting.
+     * With no response, only check the result. Never save the checkout session's stale order.
+     */
+    public function finishInitialization(OrderInterface $original, ?array $data): bool
+    {
+        $id = (int)$original->getEntityId();
+        return $this->mutex->execute($id, function () use ($id, $original, $data): bool {
+            $order = $this->orderFactory->create();
+            $this->resource->load($order, $id);
+            $payment = $order->getPayment();
+            if (!$order->getId() || !$payment || $order->getIncrementId() !== $original->getIncrementId()
+                || (int)$order->getStoreId() !== (int)$original->getStoreId()
+                || $payment->getMethod() !== $original->getPayment()->getMethod()
+            ) {
+                throw new \DomainException('Order changed during initialization.');
+            }
+            $flow = $data['flow_order_no'] ?? '';
+            $known = $this->initializedFlow($order);
+            if (!is_string($flow) || ($known !== '' && $flow !== '' && $known !== $flow)
+                || (isset($data['mch_order_no']) && $data['mch_order_no'] !== $order->getIncrementId())
+            ) {
+                throw new \DomainException('Conflicting Conflux initialization.');
+            }
+            if ($known !== '' && $payment->getAdditionalInformation('conflux_captured_flow') === $known
+                && $this->alreadyCaptured($order, $known)
+            ) {
+                return true;
+            }
+            if ($data === null) {
+                return false;
+            }
+            if (!in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)
+                || (float)$order->getTotalPaid() !== 0.0 || $order->hasInvoices()
+                || ($known !== '' && $flow === '')
+            ) {
+                throw new \DomainException('Order is no longer awaiting initialization.');
+            }
+            $payment->setAdditionalInformation('conflux_response', $this->paymentMetadata($data));
+            if ($flow !== '') {
+                $payment->setTransactionId($flow);
+                $payment->setLastTransId($flow);
+            }
+            $this->clearCardData($order);
+            $order->addCommentToStatusHistory(__('Conflux payment was initialized. Flow order: %1', $flow));
+            $this->orders->save($order);
+            return false;
+        });
+    }
+
+    private function initializedFlow(Order $order): string
+    {
+        $payment = $order->getPayment();
+        $response = $payment->getAdditionalInformation('conflux_response');
+        $flow = $response['flow_order_no'] ?? '';
+        $last = (string)$payment->getLastTransId();
+        if (!is_string($flow) || ($flow !== '' && $last !== '' && $flow !== $last)) {
+            throw new \DomainException('Conflicting local Conflux Flow.');
+        }
+        return $flow !== '' ? $flow : $last;
+    }
+
+    private function queryPayment(Order $order): array
+    {
+        return $this->client->queryPayment(
+            (string)$order->getIncrementId(),
+            $order->getPayment()->getMethod(),
+            (int)$order->getStoreId()
+        );
     }
 
     /** Apply a verified webhook. Only webhooks update notification metadata. */
@@ -44,15 +171,22 @@ class PaymentResult
             throw new \DomainException('Invalid notification ID.');
         }
 
-        // Delivery order is not authoritative. Check a potentially destructive failure outside both locks.
+        // A signed notification alone must never establish a missing Flow.
+        $earlySuccess = ($data['trade_status'] ?? null) === 'SUCCESS'
+            && $this->isPendingCandidate($original) && $this->initializedFlow($original) === '';
         $confirmed = null;
-        if (($data['trade_status'] ?? null) === 'FAILED' && $this->mayCancel($original)) {
+        if ($earlySuccess) {
+            $this->validatePayment($original, $data, true);
+            $query = $this->queryPayment($original);
+            if (($query['trade_status'] ?? null) !== 'SUCCESS'
+                || ($query['flow_order_no'] ?? null) !== $data['flow_order_no']
+            ) {
+                throw new \DomainException('Conflux has not confirmed the notified payment.');
+            }
+            $this->validatePayment($original, $query, true);
+        } elseif (($data['trade_status'] ?? null) === 'FAILED' && $this->mayCancel($original)) {
             $this->validatePayment($original, $data);
-            $query = $this->client->queryPayment(
-                (string)$original->getIncrementId(),
-                $original->getPayment()->getMethod(),
-                (int)$original->getStoreId()
-            );
+            $query = $this->queryPayment($original);
             $this->validatePayment($original, $query);
             $confirmed = $query['trade_status'] ?? null;
             if (!in_array($confirmed, ['SUCCESS', 'FAILED'], true)) {
@@ -60,7 +194,7 @@ class PaymentResult
             }
         }
 
-        $apply = function (Order $order) use ($notification, $data, $notifyId, $confirmed, $original): void {
+        $apply = function (Order $order) use ($data, $notifyId, $confirmed, $original): void {
             $payment = $order->getPayment();
             $flow = $data['flow_order_no'];
             $ids = (array)$payment->getAdditionalInformation('conflux_notify_ids');
@@ -85,17 +219,24 @@ class PaymentResult
                     throw new \DomainException('Order changed or cannot be canceled.');
                 }
                 $order->cancel();
-                $order->addCommentToStatusHistory(__('Conflux payment failed: %1', $data['fail_reason'] ?? ''));
+                $order->addCommentToStatusHistory(__('Conflux payment failed.'));
             }
 
             if ($notifyId !== '' && !in_array($notifyId, $ids, true)) {
                 $ids[] = $notifyId;
                 $payment->setAdditionalInformation('conflux_notify_ids', $ids);
             }
-            $payment->setAdditionalInformation('conflux_last_notification', $notification);
+            $payment->setAdditionalInformation('conflux_last_notification', [
+                'notify_id' => $notifyId,
+                'data' => $this->paymentMetadata($data),
+            ]);
             $this->orders->save($order);
         };
-        $this->withVerifiedPayment($original, $data, $apply, $confirmed === 'FAILED');
+        $this->withVerifiedPayment(
+            $original, $confirmed === 'SUCCESS' ? $query : $data, $apply,
+            cancelPending: $confirmed === 'FAILED',
+            allowRecovery: $earlySuccess
+        );
     }
 
     private function mayCancel(Order $order): bool
@@ -131,32 +272,73 @@ class PaymentResult
         ]);
     }
 
+    /** Only an actual local capture, with a matching invoice, permits the success page. */
+    public function checkoutStatus(int $orderId, bool $refresh = true): string
+    {
+        try {
+            $outcome = $refresh ? $this->poll($orderId) : null;
+        } catch (\Throwable $e) {
+            $this->logger->warning('Conflux status check deferred for order ID {id} ({type})', [
+                'id' => $orderId, 'type' => get_class($e),
+            ]);
+            $outcome = null;
+        }
+
+        // A notification may have committed while the gateway query was in flight.
+        $order = $this->orderFactory->create();
+        $this->resource->load($order, $orderId);
+        if (!$order->getId() || !$order->getPayment()) {
+            return 'PENDING';
+        }
+        if ($order->isCanceled()) {
+            return 'FAILED';
+        }
+        if ($order->getState() === Order::STATE_CLOSED || (float)$order->getTotalRefunded() > 0) {
+            return 'REFUNDED';
+        }
+        try {
+            $flow = $this->initializedFlow($order);
+            if ($flow !== '' && $this->alreadyCaptured($order, $flow)) {
+                return 'SUCCESS';
+            }
+            if ($outcome === 'FAILED' && $this->isPendingCandidate($order) && $this->mayCancel($order)) {
+                return 'FAILED';
+            }
+        } catch (\DomainException $e) {
+            return 'PENDING';
+        }
+        return 'PENDING';
+    }
+
     /** Routine polling can settle a payment but must never cancel an order early. */
     public function reconcilePending(int $orderId): void
+    {
+        $this->poll($orderId);
+    }
+
+    private function poll(int $orderId): ?string
     {
         $original = $this->orderFactory->create();
         $this->resource->load($original, $orderId);
         if (!$this->isPendingCandidate($original)) {
-            return;
+            return null;
         }
-        $payment = $original->getPayment();
-        $response = $payment->getAdditionalInformation('conflux_response');
-        $flow = $response['flow_order_no'] ?? $payment->getLastTransId();
-        if (!is_string($flow) || $flow === '' || $this->alreadyCaptured($original, $flow)) {
-            return;
+        $flow = $this->initializedFlow($original);
+        if ($this->alreadyCaptured($original, $flow)) {
+            return null;
         }
 
         // Keep network waits outside the Flow and order locks.
-        $data = $this->client->queryPayment(
-            (string)$original->getIncrementId(),
-            $payment->getMethod(),
-            (int)$original->getStoreId()
-        );
+        $data = $this->queryPayment($original);
         $status = $data['trade_status'] ?? null;
-        if (in_array($status, ['PENDING', 'FAILED'], true)) {
-            return;
+        if ($status === 'PENDING') {
+            return null;
         }
-        if ($status !== 'SUCCESS' || ($data['flow_order_no'] ?? null) !== $flow) {
+        if ($status === 'FAILED') {
+            $this->validatePayment($original, $data);
+            return 'FAILED';
+        }
+        if ($status !== 'SUCCESS' || ($flow !== '' && ($data['flow_order_no'] ?? null) !== $flow)) {
             throw new \DomainException('Unexpected reconciliation status or Flow.');
         }
         $this->withVerifiedPayment($original, $data, function (Order $order) use ($original, $data): void {
@@ -166,7 +348,8 @@ class PaymentResult
             $this->recordCapture($order, $data['flow_order_no']);
             $order->addCommentToStatusHistory(__('Conflux payment verified by scheduled reconciliation.'));
             $this->orders->save($order);
-        });
+        }, allowRecovery: $flow === '');
+        return 'SUCCESS';
     }
 
     private function isPendingCandidate(Order $order): bool
@@ -206,14 +389,19 @@ class PaymentResult
             return $cancel((int)$order->getId());
         };
 
-        return (bool)$this->withVerifiedPayment($original, $data, $apply, ($data['trade_status'] ?? null) === 'FAILED');
+        return (bool)$this->withVerifiedPayment(
+            $original, $data, $apply,
+            cancelPending: ($data['trade_status'] ?? null) === 'FAILED',
+            allowRecovery: ($data['trade_status'] ?? null) === 'SUCCESS' && $this->initializedFlow($original) === ''
+        );
     }
 
     private function withVerifiedPayment(
         Order $original,
         array $data,
         callable $apply,
-        bool $cancelPending = false
+        bool $cancelPending = false,
+        bool $allowRecovery = false
     ): mixed {
         $flow = $data['flow_order_no'] ?? null;
         if (!is_string($flow) || !preg_match('/^[!-~]{1,100}$/D', $flow)) {
@@ -221,6 +409,19 @@ class PaymentResult
         }
         if (!in_array($data['trade_status'] ?? null, ['SUCCESS', 'FAILED'], true)) {
             throw new \DomainException('Unexpected payment status.');
+        }
+        // Never hold sales or Flow locks across paginated history requests.
+        $checkHistory = $data['trade_status'] === 'SUCCESS'
+            && !in_array($original->getState(), [Order::STATE_CANCELED, Order::STATE_CLOSED, Order::STATE_COMPLETE], true)
+            && !$this->alreadyCaptured($original, $flow);
+        if ($checkHistory) {
+            $this->validatePayment($original, $data, $allowRecovery);
+            $this->transactions->check(
+                $data,
+                $original->getPayment()->getMethod(),
+                (int)$original->getStoreId(),
+                (string)$original->getCreatedAt()
+            );
         }
         $key = self::flowLockKey($flow);
         $locked = false;
@@ -233,7 +434,7 @@ class PaymentResult
         }
         try {
             $orderId = (int)$original->getEntityId();
-            $process = function () use ($original, $orderId, $data, $flow, $apply, $key, &$locked) {
+            $process = function () use ($original, $orderId, $data, $flow, $apply, $key, &$locked, $allowRecovery, $checkHistory) {
                 if (!$locked) {
                     // Never wait in reverse lock order. A webhook may own the Flow and need this row.
                     $locked = $this->locks->lock($key, 0);
@@ -251,15 +452,28 @@ class PaymentResult
                     throw new \DomainException('Order changed during verification.');
                 }
 
-                $this->validatePayment($order, $data);
+                $recover = $allowRecovery && $data['trade_status'] === 'SUCCESS' && $this->initializedFlow($order) === '';
+                $this->validatePayment($order, $data, $recover);
                 if ($this->alreadyCaptured($order, $flow)) {
                     return false;
+                }
+                if ($data['trade_status'] === 'SUCCESS' && !$checkHistory
+                    && !in_array($order->getState(), [Order::STATE_CANCELED, Order::STATE_CLOSED, Order::STATE_COMPLETE], true)
+                ) {
+                    throw new \DomainException('Payment history must be checked before capture.');
                 }
                 // A late delivery for a reconciled original must not reopen it or book the Flow again.
                 if ($order->isCanceled() && $this->assignedToRebuild($order, $flow)) {
                     return false;
                 }
-                $this->checkFlowOwnership($order, $flow);
+                if ($recover) {
+                    $this->checkRecovery($order, $original, $flow);
+                }
+                $this->checkFlowOwnership($order, $flow, $recover);
+                if ($recover) {
+                    $order->addCommentToStatusHistory(__('Conflux Flow %1 verified by merchant order number.', $flow))
+                        ->setIsCustomerNotified(false);
+                }
                 return $apply($order);
             };
             return $this->mutex->execute($orderId, $process);
@@ -301,20 +515,41 @@ class PaymentResult
         $this->checkFlowOwnership($order, $data['flow_order_no'], true);
     }
 
-    private function validatePayment(Order $order, array $data, bool $manual = false): void
+    /** Called only under the Flow and order locks, after a successful merchant-order lookup. */
+    private function checkRecovery(Order $order, Order $original, string $flow): void
+    {
+        $payment = $order->getPayment();
+        $last = $payment->getAdditionalInformation('conflux_last_notification');
+        if (!$this->isPendingCandidate($order) || $order->getUpdatedAt() !== $original->getUpdatedAt()
+            || $order->getPaymentsCollection()->count() !== 1 || $order->hasShipments() || $order->hasCreditmemos()
+            || $payment->getAdditionalInformation('conflux_captured_flow')
+            || $payment->getAdditionalInformation('conflux_rebuilt_flow')
+            || ($last['data']['flow_order_no'] ?? $flow) !== $flow
+        ) {
+            throw new \DomainException('Order cannot be matched automatically to a new Flow.');
+        }
+        // Increment IDs need only be unique within a Magento store.
+        $db = $this->resource->getConnection();
+        $duplicate = $db->select()->from($this->resource->getMainTable(), 'entity_id')
+            ->where('increment_id = ?', $order->getIncrementId())->where('entity_id <> ?', $order->getId())->limit(1);
+        $activity = $db->select()->from($this->resource->getTable('sales_payment_transaction'), 'transaction_id')
+            ->where('order_id = ?', $order->getId())->limit(1);
+        if ($db->fetchOne($duplicate) || $db->fetchOne($activity)) {
+            throw new \DomainException('Ambiguous order number or existing payment transaction.');
+        }
+    }
+
+    private function validatePayment(Order $order, array $data, bool $allowMissingFlow = false): void
     {
         $payment = $order->getPayment();
         $response = (array)$payment->getAdditionalInformation('conflux_response');
         $flow = $data['flow_order_no'] ?? null;
-        $lastId = (string)$payment->getLastTransId();
-        $initialized = $response['flow_order_no'] ?? $lastId;
-        // A manual recovery may be the first time a missing Flow is stored locally.
+        $initialized = $this->initializedFlow($order);
         if ($initialized === '' && $order->isCanceled() && $payment->getAdditionalInformation('conflux_rebuilt_order_id')) {
             $initialized = $payment->getAdditionalInformation('conflux_rebuilt_flow');
         }
         if (
-            !is_string($flow) || $flow === '' || ($initialized !== $flow && (!$manual || $initialized !== ''))
-            || ($lastId !== '' && $lastId !== $flow)
+            !is_string($flow) || $flow === '' || ($initialized !== $flow && (!$allowMissingFlow || $initialized !== ''))
         ) {
             throw new \DomainException('Flow does not match the initialized payment.');
         }
@@ -396,6 +631,17 @@ class PaymentResult
         return true;
     }
 
+    public function assertRefundableCapture(Order $order, string $flow): void
+    {
+        if ($order->getPayment()->getAdditionalInformation('conflux_captured_flow') !== $flow
+            || $order->getPayment()->getAdditionalInformation('conflux_rebuilt_flow')
+            || !$this->alreadyCaptured($order, $flow)
+        ) {
+            throw new \DomainException('Refund does not match a settled Conflux capture.');
+        }
+        $this->checkFlowOwnership($order, $flow);
+    }
+
     public function recordCapture(Order $order, string $flow): void
     {
         if (!$order->canInvoice() || (float)$order->getTotalCanceled() > 0) {
@@ -404,6 +650,7 @@ class PaymentResult
 
         // Conflux has already charged the customer. Magento expects the base amount here.
         $payment = $order->getPayment();
+        $this->clearCardData($order);
         $payment->setTransactionId($flow);
         $payment->setIsTransactionPending(false);
         $payment->setCurrencyCode($order->getBaseCurrencyCode());
@@ -419,6 +666,20 @@ class PaymentResult
         }
         $payment->setAdditionalInformation('conflux_captured_flow', $flow);
         $order->addCommentToStatusHistory(__('Conflux payment succeeded. Flow order: %1', $flow));
+    }
+
+    private function clearCardData(Order $order): void
+    {
+        $payment = $order->getPayment();
+        if ($payment->getMethod() !== Direct::METHOD_CODE) {
+            return;
+        }
+        $number = (string)$payment->getAdditionalInformation('conflux_card_number');
+        if ($number !== '' && !$payment->getAdditionalInformation('conflux_card_number_masked')) {
+            $payment->setAdditionalInformation('conflux_card_number_masked', Direct::maskCardNumber($number));
+        }
+        $payment->unsAdditionalInformation('conflux_card_number');
+        $payment->unsAdditionalInformation('conflux_cvv');
     }
 
     private function isSettled(Order $order, Invoice $invoice, string $flow): bool

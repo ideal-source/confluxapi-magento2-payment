@@ -8,4 +8,7 @@
             </argument>
         </arguments>
     </type>
+    <type name="Magento\Checkout\Controller\Onepage\Success">
+        <plugin name="conflux_guard_success" type="Conflux\Payment\Plugin\GuardSuccess" sortOrder="5"/>
+    </type>
 </config>

@@ -1,5 +1,12 @@
 # Conflux API Payment for Magento 2
 
+## Payment results and refunds in 1.0.5
+
+- Direct and Hosted returns check the store, current checkout session and order reference. Only a matched capture and paid invoice allow checkout success. During a challenge or a delayed response, complete the original verification and check the status again without placing a new order.
+- Grant payment query, transaction list and `/api/v1/refund/query` access for both methods. Configure HTTPS payment and refund notifications at `/conflux/notify/index/` and retain this destination when refunding through Conflux. The module never initiates a gateway refund.
+- Verified successful refunds create offline credit memos keyed by the gateway refund ID. Partial credits use amount-only adjustments. A final full refund credits remaining item quantities and offsets earlier adjustments. Review item, tax and inventory allocations separately. Manual credit memos, rebuilt orders, unrepresentable currency conversions and missing captures require review.
+- Run the default Magento cron group. Every five minutes each enabled store and method scans a page of 50 refunds applied for within the last seven days, resuming pagination on later runs. Review historical credits in that window before enabling. Reconcile older missed events, disabled methods and exceptions separately. Monitor non-200 responses, `Review Conflux refund` and `refund scan deferred` warnings.
+
 [简体中文](README.zh_CN.md)
 
 Conflux API Payment for Magento 2 provides two payment methods for Magento checkout:
@@ -8,6 +15,13 @@ Conflux API Payment for Magento 2 provides two payment methods for Magento check
 - **Conflux Hosted Checkout** (`conflux_checkout`)
 
 The module creates Conflux payment requests from Magento orders, redirects customers when required, and handles Conflux payment notifications to update Magento order status.
+
+## Direct checkout upgrade and reconciliation
+
+- Pause checkout for the upgrade. Run `setup:upgrade`, redeploy static assets, clear caches and refresh open checkouts. A one-way data patch removes legacy card numbers, CVVs and expiration fields from cart and order payment JSON in batches. It preserves masked numbers. Review backups, external systems and logs separately. Resolve invalid JSON containing legacy card fields before rerunning the upgrade.
+- Direct requires same-origin HTTPS. The order request contains only brand, last four digits, an attempt identifier and device metadata for the payment. After placement, POST the card fields, identifier and Magento form key to `conflux/direct/start`. Update custom storefronts accordingly. The merchant server still handles card data. Disable request body recording in proxies, APM and application logs. Browser time zones retain minute offsets.
+- Both methods commit an attempt marker before contacting Conflux. Repeated starts only check payment status. Review the merchant order and Flow before retrying an uncertain payment. Never reset the marker to force another charge.
+- Grant both methods access to `/api/v1/query` and `/api/v1/transaction/list`. Before booking, callbacks, polling and expiry checks review refunds, inquiries, disputes and warnings. A definitively failed refund is ignored. Incomplete or unavailable history defers booking for review. History is paged by time window and adds at least three calls per full check. Verify rate limits and webhook timeouts before deployment.
 
 ## Requirements
 
@@ -203,37 +217,22 @@ The module sends these URLs to Conflux when creating payments.
 https://your-domain.com/conflux/notify/index
 ```
 
-Conflux should send payment notifications to this URL with the `POST` method.
+Send payment and refund notifications to this address by POST.
 
-### Hosted Checkout Cancel URL
-
-```text
-https://your-domain.com/conflux/checkout/cancel
-```
-
-Customers are returned to this URL when they cancel hosted checkout.
-
-### Success URL
+### Payment return URL
 
 ```text
-https://your-domain.com/checkout/onepage/success
+https://your-domain.com/conflux/checkout/status/ref/{order_id}/
 ```
 
-Customers are returned to Magento's standard checkout success page after payment flow completion.
+Direct and Hosted returns, including cancellations of new Hosted sessions, use this URL. Magento checks the original checkout session and server-side payment status before showing success, failure or a pending message. Preserve the order reference in the return path.
 
 ## Payment Notification Handling
 
-The notification controller accepts Conflux `PAYMENT` notifications.
-
-The module uses the Magento order increment ID from:
-
-```text
-data.mch_order_no
-```
-
-Expected notification behavior:
+The controller accepts `PAYMENT` and `REFUND`. It reads the Magento increment ID `mch_order_no` and transaction details from signed `data_raw`.
 
 - A verified payment is recorded once per Flow with a paid invoice. Late success on a cancelled order adds a private review note and leaves the order cancelled.
+- If a signed success notification arrives before the payment response saves a Flow, the plugin looks up the pending original order using its store, payment method and merchant order number. It requires a matching `SUCCESS`, Flow, order number, amount and currency. A later checkout response reloads the order under lock and preserves any completed capture.
 - A failure notification triggers a payment lookup before cancellation. The payment must be confirmed failed, the payment history must be clear and Magento must allow cancellation.
 - Invalid JSON, unknown orders, invalid payment methods, or invalid signatures return an error HTTP response.
 
@@ -241,7 +240,9 @@ Expected notification behavior:
 
 Keep the Magento Cron `default` group running. Check `cron_schedule` for the job `conflux_reconcile_payments`. Every five minutes it checks pending Conflux orders that are at least five minutes old and less than 24 hours old. Each run checks up to 50 orders and stops starting new lookups after 30 seconds. The next run resumes the batch.
 
-The job only queries Conflux. It verifies the original Flow, order number, amount and currency before recording a `SUCCESS` payment and paid invoice. It never charges the customer again. Other results leave the order and its expiry timer unchanged. Check the logs for lookup errors or conflicts. Review linked replacement orders and older backlog separately.
+The job queries Conflux by `mch_order_no` (including leading zeros), even if the payment response was lost. It never charges the customer again. It requires `SUCCESS`, a valid Flow, and matching order number, amount and currency. An existing Flow must match. For a missing Flow the plugin records the recovered Flow, capture, paid invoice and order note in one transaction. Successful expiry lookups use the same checks.
+
+Other polling results leave the order and its expiry timer unchanged. Check the logs for lookup errors or conflicts. Missing-Flow orders with duplicate order numbers across stores, existing transactions, fulfillment activity or linked replacements need manual review. The scheduled job does not scan orders aged 24 hours or more.
 
 ## Confirming Conflux payments on rebuilt orders
 

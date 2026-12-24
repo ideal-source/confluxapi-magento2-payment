@@ -41,6 +41,11 @@ class Client
         return $this->read('/api/v1/query', ['flow_order_no' => $flow], $methodCode, $storeId);
     }
 
+    public function queryRefund(string $flow, string $methodCode, int $storeId): array
+    {
+        return $this->read('/api/v1/refund/query', ['flow_refund_no' => $flow], $methodCode, $storeId);
+    }
+
     public function transactions(array $params, string $methodCode, int $storeId): array
     {
         return $this->read('/api/v1/transaction/list', $params, $methodCode, $storeId);
@@ -156,6 +161,12 @@ class Client
             throw new LocalizedException(__('Conflux API base URL is not configured correctly.'));
         }
 
+        // Direct payments transport card data. Only isolated loopback tests may use plain HTTP.
+        if ($methodCode === 'conflux_direct' && !str_starts_with($baseUrl, 'https://')
+            && !in_array(parse_url($baseUrl, PHP_URL_HOST), ['127.0.0.1', '[::1]'], true)
+        ) {
+            throw new LocalizedException(__('Conflux API base URL is not configured correctly.'));
+        }
         return $baseUrl;
     }
 

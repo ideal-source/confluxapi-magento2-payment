@@ -8,15 +8,18 @@ use Conflux\Payment\Model\Api\PaymentRedirectHandler;
 use Conflux\Payment\Model\Direct;
 use Conflux\Payment\Model\Direct\PaymentStarter;
 use Magento\Checkout\Model\Session as CheckoutSession;
-use Magento\Framework\App\Action\HttpGetActionInterface;
+use Magento\Framework\App\Action\HttpPostActionInterface;
+use Magento\Framework\App\Request\Http;
+use Magento\Framework\Data\Form\FormKey\Validator;
 use Magento\Framework\Controller\Result\Redirect;
 use Magento\Framework\Controller\Result\RedirectFactory;
-use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Message\ManagerInterface;
 
-class Start implements HttpGetActionInterface
+class Start implements HttpPostActionInterface
 {
     public function __construct(
+        private readonly Http $request,
+        private readonly Validator $formKey,
         private readonly CheckoutSession $checkoutSession,
         private readonly RedirectFactory $redirectFactory,
         private readonly ManagerInterface $messageManager,
@@ -28,6 +31,9 @@ class Start implements HttpGetActionInterface
     public function execute(): Redirect
     {
         $resultRedirect = $this->redirectFactory->create();
+        if (!$this->formKey->validate($this->request)) {
+            return $resultRedirect->setPath('checkout/onepage/failure');
+        }
         $order = $this->checkoutSession->getLastRealOrder();
 
         if (!$order || !$order->getEntityId()) {
@@ -41,10 +47,9 @@ class Start implements HttpGetActionInterface
         }
 
         try {
-            $response = $this->paymentStarter->start($order);
-        } catch (LocalizedException $exception) {
-            $this->messageManager->addErrorMessage($exception->getMessage());
-            return $resultRedirect->setPath('checkout/onepage/failure');
+            $response = $this->paymentStarter->start($order, $this->request->getPostValue());
+        } catch (\Exception $exception) {
+            return $this->redirectHandler->redirectFromFailure($order, $exception);
         }
 
         return $this->redirectHandler->redirectFromResponse($order, $response);

@@ -41,10 +41,6 @@ class Direct extends AbstractMethod
      * @var string[]
      */
     private array $cardAdditionalFields = [
-        'card_number',
-        'expiry_month',
-        'expiry_year',
-        'cvv',
         'card_type',
         'browser_screen_height',
         'browser_screen_width',
@@ -67,23 +63,28 @@ class Direct extends AbstractMethod
         }
 
         $info = $this->getInfoInstance();
+        foreach (['card_number', 'cvv', 'expiry_month', 'expiry_year', 'attempt_hash', 'card_number_masked'] as $key) {
+            $info->unsAdditionalInformation('conflux_' . $key);
+        }
         foreach ($this->cardAdditionalFields as $field) {
-            if (array_key_exists($field, $additionalData)) {
+            if (is_scalar($additionalData[$field] ?? null)) {
                 $info->setAdditionalInformation('conflux_' . $field, $additionalData[$field]);
             }
         }
 
-        if (!empty($additionalData['card_number'])) {
-            $info->setAdditionalInformation(
-                'conflux_card_number_masked',
-                $this->maskCardNumber((string)$additionalData['card_number'])
-            );
+        $attempt = $additionalData['attempt'] ?? null;
+        if (is_string($attempt) && preg_match('/^[a-f0-9]{32}$/D', $attempt)) {
+            $info->setAdditionalInformation('conflux_attempt_hash', hash('sha256', $attempt));
+        }
+        $last = $additionalData['card_last4'] ?? null;
+        if (is_string($last) && preg_match('/^\d{4}$/D', $last)) {
+            $info->setAdditionalInformation('conflux_card_number_masked', '****' . $last);
         }
 
         return $this;
     }
 
-    private function maskCardNumber(string $cardNumber): string
+    public static function maskCardNumber(string $cardNumber): string
     {
         $cardNumber = preg_replace('/\D+/', '', $cardNumber) ?: '';
 

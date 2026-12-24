@@ -9,7 +9,6 @@ use Conflux\Payment\Model\Checkout;
 use Conflux\Payment\Model\Checkout\PaymentStarter;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Magento\Framework\App\Action\HttpGetActionInterface;
-use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Controller\Result\Redirect;
 use Magento\Framework\Controller\Result\RedirectFactory;
 use Magento\Framework\Message\ManagerInterface;
@@ -44,9 +43,8 @@ class Start implements HttpGetActionInterface
 
         try {
             $response = $this->paymentStarter->start($order);
-        } catch (LocalizedException $exception) {
-            $this->messageManager->addErrorMessage($exception->getMessage());
-            return $resultRedirect->setPath('checkout/onepage/failure');
+        } catch (\Exception $exception) {
+            return $this->redirectHandler->redirectFromFailure($order, $exception);
         }
 
         return $this->redirectHandler->redirectFromResponse($order, $response);

@@ -54,7 +54,7 @@ class PaymentHistory
                             || $record['mch_order_no'] === $payment['mch_order_no'])
                             && ($type !== 'REFUND' || ($record['status'] ?? null) !== 'FAILED')
                         ) {
-                            throw new LocalizedException(__('Conflux reports a refund, dispute or warning. Review it manually.'));
+                            throw new PaymentReviewException(__('Conflux reports a refund, dispute or warning. Review it manually.'));
                         }
                     }
                     if ($page['has_more']) {

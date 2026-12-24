@@ -26,8 +26,10 @@ class PayloadBuilder
         $shippingAddress = $order->getShippingAddress() ?: $billingAddress;
 
         $payload = $this->orderDataBuilder->buildBasePayload($order, $methodCode);
-        $payload['return_url'] = $this->urlBuilder->getUrl('checkout/onepage/success', ['_secure' => true]);
-        $payload['cancel_url'] = $this->urlBuilder->getUrl('conflux/checkout/cancel', ['_secure' => true]);
+        $payload['return_url'] = $this->urlBuilder->getUrl('conflux/checkout/status', [
+            '_secure' => true, 'ref' => $order->getEntityId(),
+        ]);
+        $payload['cancel_url'] = $payload['return_url'];
         $payload['notify_url'] = $this->urlBuilder->getUrl('conflux/notify/index', ['_secure' => true]);
         $payload['description'] = 'Magento order ' . $order->getIncrementId();
         $payload['expires_in'] = $this->getExpiresIn($methodCode, $storeId);
